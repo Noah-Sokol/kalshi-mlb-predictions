@@ -108,7 +108,7 @@ Each game is represented by ~40 features built from multiple sources:
 
 - Trained on 2015–2022 regular seasons (~18,000 games)
 - Held out 2023–2024 for backtesting (never seen during training)
-- Predicts home-team win probability (calibrated with isotonic regression)
+- Predicts home-team win probability (calibrated with Platt scaling)
 - Features selected via SHAP importance analysis
 
 ### 3. Edge Detection

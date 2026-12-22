@@ -8,18 +8,236 @@ Design principles:
 - Park factors are static per team-season
 - Starting pitcher joined on name; unmatched starters get league-average fill
 """
+import logging
 import numpy as np
 import pandas as pd
 
 from src.features.park_factors import get_park_factor
 
+logger = logging.getLogger(__name__)
+
 PYTHAGOREAN_EXP = 1.83
+
+# ── Playoff pressure constants ────────────────────────────────────────────────
+# Division membership for FanGraphs team abbreviations, stable 2015–2026.
+# Used by build_playoff_pressure_features() to compute games-back standings.
+_MLB_DIVS: dict[str, set[str]] = {
+    "AL_E": {"BAL", "BOS", "NYY", "TBR", "TOR"},
+    "AL_C": {"CHW", "CLE", "DET", "KCR", "MIN"},
+    "AL_W": {"HOU", "LAA", "OAK", "SEA", "TEX"},
+    "NL_E": {"ATL", "MIA", "NYM", "PHI", "WSN"},
+    "NL_C": {"CHC", "CIN", "MIL", "PIT", "STL"},
+    "NL_W": {"ARI", "COL", "LAD", "SDP", "SFG"},
+}
+_TEAM_TO_DIV: dict[str, str] = {t: d for d, ts in _MLB_DIVS.items() for t in ts}
+_TEAM_TO_LG:  dict[str, str] = {t: d[:2] for d, ts in _MLB_DIVS.items() for t in ts}
 
 
 def pythagorean_pct(rs: float, ra: float) -> float:
     if rs + ra == 0:
         return 0.5
     return rs**PYTHAGOREAN_EXP / (rs**PYTHAGOREAN_EXP + ra**PYTHAGOREAN_EXP)
+
+
+# ── Playoff pressure features ─────────────────────────────────────────────────
+
+def build_playoff_pressure_features(games: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compute pre-game playoff pressure metrics for every game in `games`.
+
+    These features capture motivational dynamics that the base model cannot see:
+    - Eliminated teams often rest regulars and deploy September callups
+    - Clinched teams manage starter workloads for the postseason
+    - Wild-card contenders play with maximum urgency late in the season
+
+    Returned columns (one row per game_id):
+      h_games_back_div      — home team games behind their division leader
+      a_games_back_div      — away team games behind their division leader
+      h_games_back_playoff  — home team games behind the last playoff spot
+                              in their league (0 = already in playoff position)
+      a_games_back_playoff  — same for the away team
+      h_in_playoff_position — 1 if home team holds a playoff spot, else 0
+      a_in_playoff_position — same for the away team
+
+    All values are computed strictly pre-game (no lookahead): standings for a
+    game on date D are built from games completed through end of day D-1.
+
+    Playoff field per league:
+      2015–2021: 3 division winners + 2 wild cards (5 teams)
+      2022+    : 3 division winners + 3 wild cards (6 teams)
+
+    Games-back formula:
+      GB = (leader_W − team_W + team_L − leader_L) / 2, clipped to ≥ 0
+    """
+    games = games.copy()
+    games["date"] = pd.to_datetime(games["date"])
+    games["season"] = games["date"].dt.year
+
+    # Build long-form from completed games only (home_win not NaN)
+    completed = games.dropna(subset=["home_win"]).copy()
+    if completed.empty:
+        # No completed games yet — return empty placeholder
+        return pd.DataFrame(columns=[
+            "game_id",
+            "h_games_back_div", "a_games_back_div",
+            "h_games_back_playoff", "a_games_back_playoff",
+            "h_in_playoff_position", "a_in_playoff_position",
+        ])
+
+    home_rows = completed[["game_id", "date", "season", "home_team_fg", "home_win"]].rename(
+        columns={"home_team_fg": "team_fg", "home_win": "won"})
+    away_rows = completed[["game_id", "date", "season", "away_team_fg", "home_win"]].rename(
+        columns={"away_team_fg": "team_fg", "home_win": "won"})
+    away_rows = away_rows.copy()
+    away_rows["won"] = 1 - away_rows["won"]
+
+    long = pd.concat([home_rows, away_rows], ignore_index=True)
+    long["won"] = long["won"].astype(int)
+    long = long.sort_values(["season", "team_fg", "date", "game_id"]).reset_index(drop=True)
+
+    # Cumulative W-L after each game, per (season, team)
+    long["cum_w"] = long.groupby(["season", "team_fg"])["won"].cumsum()
+    long["cum_l"] = (
+        long.groupby(["season", "team_fg"]).cumcount() + 1 - long["cum_w"]
+    )
+
+    # End-of-day snapshot: last W-L per (season, team, date)
+    eod = (
+        long.groupby(["season", "team_fg", "date"])
+        .agg(eod_w=("cum_w", "max"), eod_l=("cum_l", "max"))
+        .reset_index()
+        .sort_values(["season", "team_fg", "date"])
+    )
+
+    season_results: list[pd.DataFrame] = []
+
+    for season in sorted(games["season"].unique()):
+        season_games = games[games["season"] == season].copy()
+        season_eod   = eod[eod["season"] == season].copy()
+        wc_spots     = 3 if season >= 2022 else 2
+
+        for game_date in sorted(season_games["date"].unique()):
+            day_games = season_games[season_games["date"] == game_date]
+            if day_games.empty:
+                continue
+
+            # Pre-game standings = each team's record at end of their last game before today
+            before = season_eod[season_eod["date"] < game_date]
+            if before.empty:
+                # Very start of season: all teams 0-0, games back = 0 everywhere
+                standings = pd.DataFrame(
+                    [(t, 0.0, 0.0) for t in _TEAM_TO_DIV],
+                    columns=["team_fg", "pre_w", "pre_l"],
+                )
+            else:
+                standings = (
+                    before.sort_values("date")
+                    .groupby("team_fg")
+                    .last()[["eod_w", "eod_l"]]
+                    .reset_index()
+                    .rename(columns={"eod_w": "pre_w", "eod_l": "pre_l"})
+                )
+                # Any known team missing from standings (0 games played yet) → 0-0
+                known = set(standings["team_fg"])
+                missing = [t for t in _TEAM_TO_DIV if t not in known]
+                if missing:
+                    filler = pd.DataFrame(
+                        [(t, 0.0, 0.0) for t in missing],
+                        columns=["team_fg", "pre_w", "pre_l"],
+                    )
+                    standings = pd.concat([standings, filler], ignore_index=True)
+
+            standings["div"] = standings["team_fg"].map(_TEAM_TO_DIV)
+            standings["lg"]  = standings["team_fg"].map(_TEAM_TO_LG)
+            standings = standings.dropna(subset=["div"])
+
+            # ── Games back from division leader ──────────────────────────────
+            gb_div_parts: list[pd.DataFrame] = []
+            for _, div_grp in standings.groupby("div"):
+                div_grp = div_grp.copy()
+                best = div_grp.sort_values(["pre_w", "pre_l"], ascending=[False, True]).iloc[0]
+                div_grp["gb_div"] = (
+                    (best["pre_w"] - div_grp["pre_w"] + div_grp["pre_l"] - best["pre_l"]) / 2
+                ).clip(lower=0)
+                gb_div_parts.append(div_grp)
+            standings = pd.concat(gb_div_parts, ignore_index=True)
+
+            # ── Games back from last playoff spot ────────────────────────────
+            gb_po_parts: list[pd.DataFrame] = []
+            for _, lg_grp in standings.groupby("lg"):
+                lg_grp = lg_grp.copy()
+
+                # Division leaders (gb_div == 0, one per division)
+                lg_grp["div_rank"] = (
+                    lg_grp.groupby("div")["gb_div"].rank(method="min", ascending=True)
+                )
+                lg_grp["is_div_leader"] = lg_grp["div_rank"] == 1
+
+                # Wild-card pool: non-leaders sorted by W desc, L asc
+                wc_pool = (
+                    lg_grp[~lg_grp["is_div_leader"]]
+                    .sort_values(["pre_w", "pre_l"], ascending=[False, True])
+                    .reset_index(drop=True)
+                )
+
+                if len(wc_pool) >= wc_spots:
+                    cutoff = wc_pool.iloc[wc_spots - 1]
+                elif not wc_pool.empty:
+                    cutoff = wc_pool.iloc[-1]
+                else:
+                    cutoff = lg_grp.iloc[0]  # everyone is a div leader
+
+                cutoff_w = float(cutoff["pre_w"])
+                cutoff_l = float(cutoff["pre_l"])
+
+                lg_grp["gb_playoff"] = (
+                    (cutoff_w - lg_grp["pre_w"] + lg_grp["pre_l"] - cutoff_l) / 2
+                ).clip(lower=0)
+                # Division leaders are already in: override to 0
+                lg_grp.loc[lg_grp["is_div_leader"], "gb_playoff"] = 0.0
+
+                gb_po_parts.append(lg_grp)
+            standings = pd.concat(gb_po_parts, ignore_index=True)
+
+            # ── Join standings to today's games ─────────────────────────────
+            h_std = standings[["team_fg", "gb_div", "gb_playoff"]].rename(columns={
+                "team_fg":   "home_team_fg",
+                "gb_div":    "h_games_back_div",
+                "gb_playoff": "h_games_back_playoff",
+            })
+            a_std = standings[["team_fg", "gb_div", "gb_playoff"]].rename(columns={
+                "team_fg":   "away_team_fg",
+                "gb_div":    "a_games_back_div",
+                "gb_playoff": "a_games_back_playoff",
+            })
+            day_result = (
+                day_games[["game_id", "home_team_fg", "away_team_fg"]]
+                .merge(h_std, on="home_team_fg", how="left")
+                .merge(a_std, on="away_team_fg", how="left")
+            )
+            day_result["h_in_playoff_position"] = (
+                day_result["h_games_back_playoff"] == 0
+            ).astype(float)
+            day_result["a_in_playoff_position"] = (
+                day_result["a_games_back_playoff"] == 0
+            ).astype(float)
+
+            season_results.append(day_result[[
+                "game_id",
+                "h_games_back_div", "a_games_back_div",
+                "h_games_back_playoff", "a_games_back_playoff",
+                "h_in_playoff_position", "a_in_playoff_position",
+            ]])
+
+    if not season_results:
+        return pd.DataFrame(columns=[
+            "game_id",
+            "h_games_back_div", "a_games_back_div",
+            "h_games_back_playoff", "a_games_back_playoff",
+            "h_in_playoff_position", "a_in_playoff_position",
+        ])
+
+    return pd.concat(season_results, ignore_index=True)
 
 
 # ── Rolling team stats from game log ─────────────────────────────────────────
@@ -201,6 +419,14 @@ def build_game_features(
                on="game_id", how="left")
     )
 
+    # ── 1b. Playoff pressure features ────────────────────────────────────────
+    # Captures motivation dynamics invisible to rolling stats: eliminated teams
+    # rest starters, clinched teams manage workloads, contenders play all-out.
+    # See build_playoff_pressure_features() docstring for column definitions.
+    playoff_press = build_playoff_pressure_features(games)
+    if not playoff_press.empty:
+        feat = feat.merge(playoff_press, on="game_id", how="left")
+
     # ── 2. FanGraphs team batting (previous season) ─────────────────────────
     if "Team" in team_bat_prev.columns and "wRC+" in team_bat_prev.columns:
         bat = team_bat_prev[["Team", "wRC+"]].copy()
@@ -261,6 +487,21 @@ def build_game_features(
                                  "xFIP": "away_sp_xfip", "ERA": "away_sp_era"}),
             on="away_sp", how="left",
         )
+
+        # Warn when a scheduled starter is missing from prior-year FanGraphs data.
+        # These rows receive median-filled FIP/xFIP/ERA from win_probability._fill_features.
+        for side, sp_col, xfip_col in [
+            ("home", "home_sp", "home_sp_xfip"),
+            ("away", "away_sp", "away_sp_xfip"),
+        ]:
+            missing_mask = feat[xfip_col].isna() & feat[sp_col].notna()
+            if missing_mask.any():
+                missing_names = feat.loc[missing_mask, sp_col].unique()
+                for name in missing_names:
+                    logger.warning(
+                        "Starter not found in prior-year FanGraphs data — "
+                        "FIP/xFIP/ERA will be median-filled: %s (%s)", name, side
+                    )
 
     # ── 5b. Rolling starter form (current season, pre-game) ─────────────────
     # Captures slumps/hot-streaks missed by the prev-season FIP in section 5.
@@ -425,15 +666,40 @@ FEATURE_COLS = [
     "home_xwoba_gap",    "away_xwoba_gap",        # regression signal
     # ── Statcast team pitching (prev season) ─────────────────────────────────
     "home_pit_xwoba_gap",         "away_pit_xwoba_gap",
-    # ── Park + calendar ───────────────────────────────────────────────────────
+    # ── Playoff pressure (strictly pre-game, computed from season W-L) ─────────
+    # h/a_games_back_div:     games behind division leader (0 = leading div)
+    # h/a_games_back_playoff: games behind last playoff spot (0 = in playoff spot)
+    # Captures load-management, tanking, and contender urgency in Aug–Sep.
+    "h_games_back_div",     "a_games_back_div",
+    "h_games_back_playoff", "a_games_back_playoff",
+    # ── Park + calendar ─────────────────────────────────────
     "park_run_factor",   "game_month",
-    # Sportsbook consensus (closing line, 2021+; NaN handled by XGBoost natively)
-    # Adding market signal directly addresses probability range compression.
-    "market_home_prob",
 ]
 
+# market_home_prob is DELIBERATELY EXCLUDED from FEATURE_COLS (removed 2026-09-25).
+#
+# It used to be included as a training feature ("Adding market signal directly
+# addresses probability range compression") and was the #2 most important feature
+# by XGBoost gain. That created a train/serve skew: backtest.py/pipeline.py merge
+# real historical odds into the feature matrix BEFORE scoring, so the backtested
+# model had this feature populated ~99.7% of the time in the 2023-2024 holdout --
+# but daily_update.py's build_features_for_today() never merges odds into the
+# feature frame it passes to predict(), so the live model always had this feature
+# 100% missing. The exact same trained model was therefore meaningfully
+# better-calibrated in every backtest than in any real prediction it ever made.
+# See reports/backtest_pipeline_audit_2026-09-25.md section 3 for the measured
+# impact (Brier 0.2430 with the feature vs 0.2454 without; edge/ROI curves
+# materially different, e.g. 7% edge: +7.1% ROI with feature vs +0.6% without).
+#
+# Removing it means: (a) backtest.py and daily_update.py now evaluate/run the
+# identical model with identical inputs -- no more skew -- and (b)
+# edge = model_prob - market_prob is an honest measure of independent
+# disagreement, not a residual against a market price the model already saw.
+#
+# Do not re-add this feature without also feeding live odds into
+# build_features_for_today() BEFORE calling predict() in daily_update.py, or the
+# same skew will silently return.
+
 # Features where NaN is semantically meaningful and should NOT be filled with median.
-# XGBoost routes NaN samples to a learned default direction (sparsity-aware splits),
-# so keeping NaN here lets the model distinguish "pre-2021 (no odds data)" from
-# "2021+ game with real market probability".
-NULLABLE_FEATURE_COLS = {"market_home_prob"}
+# XGBoost routes NaN samples to a learned default direction (sparsity-aware splits).
+NULLABLE_FEATURE_COLS = set()

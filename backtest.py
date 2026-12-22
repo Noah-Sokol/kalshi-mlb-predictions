@@ -11,14 +11,33 @@ Usage:
     python backtest.py --starting-bankroll 90      # set starting bankroll
     python backtest.py --test-seasons 2            # holdout window (default 2 seasons)
 
-Quality-gate filters (ON by default):
-    --min-bet-mkt-prob 0.40   Skip bets where market gives bet-team <40%% win prob.
+Quality-gate filters:
+    --min-bet-mkt-prob 0.0    No market-prob floor (default; Monte Carlo shows removing it adds +$619/2yr).
     --min-team-win-pct 0.33   Skip bets on teams with season win%%<33%%.
-    (disable with: --min-bet-mkt-prob 0 --min-team-win-pct 0)
+    (restore floor with: --min-bet-mkt-prob 0.40)
 
 Historical odds data:
     Source  : SportsBookReview closing lines (2021-2025)
-    Avg vig : ~4.49%% (removed before edge calculation)
+    Avg vig : ~4.49%% (removed before edge calculation; this is the sportsbook vig
+              baked out of the SBR/DK closing lines to get the fair market_home_prob
+              input -- it is NOT the cost model used below.)
+
+Payout / cost model:
+    P&L is computed with Kalshi's real per-contract trading fee, applied to the
+    vig-free market_home_prob (fair market price) -- NOT a DraftKings posted
+    moneyline (see src/edge/kelly.py). fee_$ = 7%% * contracts * P * (1-P), charged
+    once at trade execution regardless of outcome, so it is subtracted from wins
+    AND added to losses. This fee peaks near a 50c price -- the opposite shape of
+    the old flat American-odds haircut this backtest used to apply -- which is why
+    edge that looked profitable under the old approximation can be wiped out here.
+
+    Caveat: Kalshi does not charge a bookmaker-style vig -- this fee is the only
+    *documented* cost modeled here. What's NOT modeled is the bid-ask spread on
+    Kalshi's actual order book: this backtest assumes you transact at the fair,
+    vig-free consensus price, but a real fill means crossing whatever spread
+    exists on Kalshi at that moment, which may be wider than a liquid sportsbook's
+    two-sided line. No historical Kalshi order-book data exists in this repo to
+    quantify that gap, so real results could still run worse than this backtest.
 """
 import argparse
 import sys
@@ -31,7 +50,8 @@ from sklearn.metrics import brier_score_loss
 import os; os.chdir(Path(__file__).parent)
 
 from src.models.win_probability import load, predict
-from src.edge.kelly import fractional_kelly, bet_recommendation
+from src.edge.kelly import fractional_kelly, bet_recommendation, kalshi_win_odds, kalshi_loss_mult
+from src.edge.filters import excluded_month, quality_gate
 
 
 def load_features(path: str = "data/processed/game_features.csv") -> pd.DataFrame:
@@ -84,21 +104,34 @@ def simulate_pnl(
     probs: np.ndarray,
     market_probs: np.ndarray,
     kelly_frac: float = 0.40,
-    min_edge: float = 0.04,
+    min_edge: float = 0.09,
     max_pct: float = 0.075,
     starting_bankroll: float = 1000.0,
     flat_bet: float = None,
-    min_bet_mkt_prob: float = 0.40,
+    min_bet_mkt_prob: float = 0.0,
     min_team_win_pct: float = 0.33,
 ) -> pd.DataFrame:
     """
-    Walk forward through test games, betting when model edge > min_edge.
+    Walk forward through test games day-by-day, betting when model edge > min_edge.
     Tracks bankroll over time (using fractional Kelly sizing).
+
+    IMPORTANT -- day-batched bankroll (matches live daily_update.py exactly, fixed
+    2026-09-25): every bet placed on the same calendar date is sized against that
+    day's STARTING bankroll (not updated bet-by-bet within the day), and all of that
+    day's P&L is applied at once before moving to the next date. This mirrors real
+    life -- daily_update.py scores and sizes an entire day's slate in one pass off a
+    single morning bankroll value; you don't get to see game 1's result before sizing
+    game 5's bet. The previous version of this function updated `bankroll` after each
+    individual row even within the same date, which implicitly (and unrealistically)
+    let a bad early result on a multi-game day shrink the size of that day's later
+    bets. Measured impact on the 2023-2024 holdout was small (max drawdown moved
+    ~0.5-1pp) but it's a real correctness fix, not just cosmetic -- multi-game days
+    are exactly the scenario that produced the 2026-09-24 "got crushed" loss.
 
     Quality gate filters (applied after edge check):
       min_bet_mkt_prob : skip the bet when the market assigns the bet-team a win
-                         probability below this threshold (default 0.40).
-                         Prevents systematically fighting heavy market favorites.
+                         probability below this threshold (default 0.0 = off).
+                         Monte Carlo analysis showed removing the 0.40 floor adds +$619 P&L/2yr.
       min_team_win_pct : skip the bet when the bet-team''s current-season rolling
                          win% is below this threshold (default 0.33).
                          Prevents over-betting clearly collapsing teams (CHW, OAK)
@@ -116,75 +149,74 @@ def simulate_pnl(
     bankroll = starting_bankroll
     rows = []
 
-    for _, row in test.sort_values("date").iterrows():
-        mp  = float(row["model_prob"])
-        mkt = float(row["market_prob"])
-        actual = row.get("home_win")
-        if pd.isna(actual) or pd.isna(mkt):
-            continue
+    test_sorted = test.sort_values("date")
+    for _day, day_games in test_sorted.groupby(test_sorted["date"], sort=True):
+        day_start_bankroll = bankroll   # every bet today is sized off THIS value
+        day_pnl = 0.0
 
-        rec = bet_recommendation(mp, mkt, bankroll,
-                                  min_edge=min_edge,
-                                  kelly_frac=kelly_frac,
-                                  max_pct_bankroll=max_pct)
-        edge = mp - mkt
-        pnl  = 0.0
+        for _, row in day_games.iterrows():
+            mp  = float(row["model_prob"])
+            mkt = float(row["market_prob"])
+            actual = row.get("home_win")
+            if pd.isna(actual) or pd.isna(mkt):
+                continue
 
-        # ── Quality gate filters ──────────────────────────────────────────────────
-        if rec["bet_side"] is not None:
-            _home_bet  = rec["bet_side"] in ("YES", "home")
-            _bet_mkt   = mkt if _home_bet else (1.0 - mkt)
-            # Season-to-date win% AND last-20-game win% (catches mid-season collapses faster)
-            _wpc_col   = "h_rolling_win_pct"       if _home_bet else "a_rolling_win_pct"
-            _wpc20_col = "h_rolling_win_pct_last20" if _home_bet else "a_rolling_win_pct_last20"
-            _wpc_val   = row.get(_wpc_col)
-            _wpc20_val = row.get(_wpc20_col)
-            # Market-side filter: bet-team market prob too low
-            if min_bet_mkt_prob > 0 and _bet_mkt < min_bet_mkt_prob:
-                rec = {"bet_side": None, "kelly_pct": 0, "bet_dollars": 0}
-            # Season-to-date win% filter
-            elif (min_team_win_pct > 0
-                  and pd.notna(_wpc_val)
-                  and float(_wpc_val) < min_team_win_pct):
-                rec = {"bet_side": None, "kelly_pct": 0, "bet_dollars": 0}
-            # Last-20-game win% filter (catches recent collapses; uses slightly lower threshold)
-            elif (min_team_win_pct > 0
-                  and pd.notna(_wpc20_val)
-                  and float(_wpc20_val) < min_team_win_pct - 0.05):
-                rec = {"bet_side": None, "kelly_pct": 0, "bet_dollars": 0}
+            # Month exclusion: April only (thin rolling stats, historical WR 35-40%).
+            # September removed from block: playoff pressure features (h/a_games_back_playoff)
+            # now capture the load-management signal that previously caused underperformance.
+            if excluded_month(row["date"]) is not None:
+                continue
 
-        if rec["bet_side"] is not None:
-            dollars = flat_bet if flat_bet is not None else rec["bet_dollars"]
-            # kelly.py returns "YES"/"NO"; treat "YES"/home as betting home team wins
-            if rec["bet_side"] in ("YES", "home"):
-                won = float(actual) == 1.0
-                win_odds = (1.0 - mkt) / mkt if mkt > 0 else 1.0
-            else:  # "NO" / away
-                won = float(actual) == 0.0
-                edge = (1 - mp) - (1 - mkt)
-                # Away contract costs (1-mkt), pays $1 → net odds = mkt/(1-mkt)
-                win_odds = mkt / (1.0 - mkt) if mkt < 1 else 1.0
+            rec = bet_recommendation(mp, mkt, day_start_bankroll,
+                                      min_edge=min_edge,
+                                      kelly_frac=kelly_frac,
+                                      max_pct_bankroll=max_pct)
+            edge = mp - mkt
+            pnl  = 0.0
 
-            if won:
-                pnl = dollars * win_odds
-            else:
-                pnl = -dollars
-            bankroll = max(bankroll + pnl, 0.01)
+            # -- Quality gate filters (shared with daily_update.py via src/edge/filters.py) --
+            rec, _ = quality_gate(rec, row, mkt, min_team_win_pct, min_bet_mkt_prob)
 
-        rows.append({
-            "date":          row.get("date"),
-            "home_team_fg":  row.get("home_team_fg"),
-            "away_team_fg":  row.get("away_team_fg"),
-            "model_prob":    round(mp, 4),
-            "market_prob":   round(mkt, 4),
-            "edge":          round(edge, 4),
-            "bet_side":      rec["bet_side"],
-            "kelly_pct":     round(rec.get("kelly_pct", 0), 4),
-            "bet_dollars":   round(rec.get("bet_dollars", 0), 2),
-            "outcome_home_win": int(actual),
-            "pnl":           round(pnl, 2),
-            "bankroll":      round(bankroll, 2),
-        })
+            if rec["bet_side"] is not None:
+                dollars = flat_bet if flat_bet is not None else rec["bet_dollars"]
+                if rec["bet_side"] in ("YES", "home"):
+                    won = float(actual) == 1.0
+                else:  # "NO" / away
+                    won = float(actual) == 0.0
+                    edge = (1 - mp) - (1 - mkt)
+
+                # Kalshi's real per-contract fee model, applied to the vig-free market
+                # price (mkt) -- NOT a DraftKings posted moneyline. Fee is owed upfront
+                # at purchase, so it is netted out of wins and added on top of losses.
+                win_odds  = kalshi_win_odds(mkt, rec["bet_side"])
+                loss_mult = kalshi_loss_mult(mkt, rec["bet_side"])
+
+                pnl = dollars * win_odds if won else dollars * loss_mult
+                day_pnl += pnl
+
+            rows.append({
+                "date":          row.get("date"),
+                "home_team_fg":  row.get("home_team_fg"),
+                "away_team_fg":  row.get("away_team_fg"),
+                "model_prob":    round(mp, 4),
+                "market_prob":   round(mkt, 4),
+                "edge":          round(edge, 4),
+                "bet_side":      rec["bet_side"],
+                "kelly_pct":     round(rec.get("kelly_pct", 0), 4),
+                "bet_dollars":   round(rec.get("bet_dollars", 0), 2),
+                "outcome_home_win": int(actual),
+                "pnl":           round(pnl, 2),
+                "bankroll":      None,  # filled in below once the day's total P&L is known
+            })
+
+        # Apply the WHOLE day's P&L at once, then stamp every row from today with
+        # the resulting end-of-day bankroll (rows within a day never see each
+        # other's outcome -- this is what makes it "day-batched").
+        bankroll = max(bankroll + day_pnl, 0.01)
+        for r in reversed(rows):
+            if r["bankroll"] is not None:
+                break
+            r["bankroll"] = round(bankroll, 2)
 
     return pd.DataFrame(rows)
 
@@ -329,7 +361,13 @@ def main():
     ap.add_argument("--feature-file",  default="data/processed/game_features.csv")
     ap.add_argument("--test-seasons",  type=int,   default=2)
     ap.add_argument("--kelly-frac",    type=float, default=0.40)
-    ap.add_argument("--min-edge",      type=float, default=0.08)
+    ap.add_argument("--min-edge",      type=float, default=0.09,
+                    help="Min edge threshold (default 0.09 -- best-supported threshold after "
+                         "removing market_home_prob as a model feature 2026-09-25, which fixed a "
+                         "train/serve skew that had inflated every prior threshold recommendation. "
+                         "See reports/backtest_pipeline_audit_2026-09-25.md. 7-8%% is marginal, "
+                         "9%% is the most robust profitable point (n=443/2yr, calibration p=0.046), "
+                         "11-12%% score higher in Monte Carlo but on a much thinner sample.")
     ap.add_argument("--opening-line", action="store_true",
                     help="Use sportsbook OPENING lines instead of closing lines (~10am proxy)")
     ap.add_argument("--flat-bet",       type=float, default=None,
@@ -337,8 +375,8 @@ def main():
     ap.add_argument("--market-blend",    type=float, default=0.0,
                     help="Blend model with market: final_prob = (1-blend)*model + blend*market. "
                          "0=model only, 1=market only. Analysis suggests 0.5-0.8 is optimal.")
-    ap.add_argument("--min-bet-mkt-prob", type=float, default=0.40,
-                    help="Skip bets where bet-team market prob < this (0=off, default 0.40)")
+    ap.add_argument("--min-bet-mkt-prob", type=float, default=0.0,
+                    help="Skip bets where bet-team market prob < this (0=off, default 0; restore old behavior with 0.40)")
     ap.add_argument("--min-team-win-pct",  type=float, default=0.33,
                     help="Skip bets on teams with current-season win%% < this (0=off, default 0.33)")
     ap.add_argument("--starting-bankroll", type=float, default=1000.0,

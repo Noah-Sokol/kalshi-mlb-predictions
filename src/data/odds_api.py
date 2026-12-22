@@ -12,7 +12,7 @@ import json
 import os
 import time
 from pathlib import Path
-from datetime import date, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
 import requests
@@ -23,7 +23,7 @@ ODDS_API_BASE = "https://api.the-odds-api.com/v4"
 SPORT_KEY = "baseball_mlb"
 CACHE_DIR = Path("data/cache/odds_api")
 
-PREFERRED_BOOKS = ["draftkings", "fanduel", "betmgm", "caesars", "bovada"]
+PREFERRED_BOOKS = ["draftkings"]
 
 # The Odds API team names → our FanGraphs abbreviations
 _NAME_TO_FG = {
@@ -42,6 +42,14 @@ _NAME_TO_FG = {
     "Cleveland Indians": "CLE", "Los Angeles Angels of Anaheim": "LAA",
     "Athletics": "OAK", "Las Vegas Athletics": "OAK",
 }
+
+
+def odds_cache_path(books: Optional[list[str]] = None, regions: str = "us",
+                    day: Optional[date] = None) -> Path:
+    """Cache file for a given day/regions/books. Single source of truth for the naming."""
+    books = books or PREFERRED_BOOKS
+    day = day or date.today()
+    return CACHE_DIR / f"odds_{day.isoformat()}_{regions}_{'-'.join(sorted(books))}.json"
 
 
 def _team_to_fg(name: str) -> Optional[str]:
@@ -79,16 +87,22 @@ class OddsAPIClient:
         return bool(self.api_key)
 
     def fetch_mlb_odds(self, bookmakers: list[str] = None,
-                       cache_hours: float = 4.0) -> tuple[list[dict], int]:
+                       cache_hours: float = 4.0, regions: str = "us") -> tuple[list[dict], int]:
         """
         Returns (games_list, requests_remaining).
         Caches the response for cache_hours so reruns don't burn quota.
         Set cache_hours=0 to always bypass cache.
+
+        regions="us" covers standard sportsbooks (DraftKings etc); exchanges like
+        Novig/ProphetX live under regions="us_ex" and must be requested separately
+        -- the cache key includes both bookmakers and regions so a us_ex fetch never
+        collides with (or gets served stale data from) the standard us fetch.
         """
         import time as _time
 
+        books = bookmakers or PREFERRED_BOOKS
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache_path = CACHE_DIR / f"odds_{date.today().isoformat()}.json"
+        cache_path = odds_cache_path(books, regions)
 
         if cache_path.exists() and cache_hours > 0:
             age_hours = (_time.time() - cache_path.stat().st_mtime) / 3600
@@ -103,10 +117,10 @@ class OddsAPIClient:
             )
         params = {
             "apiKey": self.api_key,
-            "regions": "us",
+            "regions": regions,
             "markets": "h2h",
             "oddsFormat": "american",
-            "bookmakers": ",".join(bookmakers or PREFERRED_BOOKS),
+            "bookmakers": ",".join(books),
         }
         r = requests.get(
             f"{ODDS_API_BASE}/sports/{SPORT_KEY}/odds",
@@ -117,21 +131,25 @@ class OddsAPIClient:
         data = r.json()
 
         with open(cache_path, "w") as f:
-            json.dump({"data": data, "remaining": remaining}, f)
+            json.dump({"data": data, "remaining": remaining,
+                       "fetched_at": datetime.now().isoformat(timespec="seconds")}, f)
 
         return data, remaining
 
-    def get_home_win_probs(self, cache_hours: float = 4.0) -> dict[str, float]:
+    def get_home_win_probs(self, cache_hours: float = 4.0,
+                            book_key: str = "draftkings", regions: str = "us") -> dict[str, float]:
         """Returns home_team_fg -> vig-removed home win probability."""
-        raw, _ = self.fetch_mlb_odds(cache_hours=cache_hours)
-        return self._parse_probs(raw)
+        raw, _ = self.fetch_mlb_odds(bookmakers=[book_key], cache_hours=cache_hours, regions=regions)
+        return self._parse_probs(raw, book_key=book_key)
 
-    def get_home_win_probs_with_quota(self, cache_hours: float = 4.0) -> tuple[dict[str, float], int]:
+    def get_home_win_probs_with_quota(self, cache_hours: float = 4.0,
+                                       book_key: str = "draftkings",
+                                       regions: str = "us") -> tuple[dict[str, float], int]:
         """Returns (home_team_fg -> prob, requests_remaining)."""
-        raw, remaining = self.fetch_mlb_odds(cache_hours=cache_hours)
-        return self._parse_probs(raw), remaining
+        raw, remaining = self.fetch_mlb_odds(bookmakers=[book_key], cache_hours=cache_hours, regions=regions)
+        return self._parse_probs(raw, book_key=book_key), remaining
 
-    def _parse_probs(self, raw: list) -> dict[str, float]:
+    def _parse_probs(self, raw: list, book_key: str = "draftkings") -> dict[str, float]:
         result = {}
         for game in raw:
             home_name = game.get("home_team", "")
@@ -139,9 +157,10 @@ class OddsAPIClient:
             home_fg = _team_to_fg(home_name)
             if not home_fg:
                 continue
-            # Average implied probs across available bookmakers
             home_probs, away_probs = [], []
             for book in game.get("bookmakers", []):
+                if book.get("key") != book_key:
+                    continue
                 for market in book.get("markets", []):
                     if market.get("key") != "h2h":
                         continue
@@ -152,12 +171,13 @@ class OddsAPIClient:
                         home_probs.append(hp)
                         away_probs.append(ap)
             if home_probs:
-                avg_home = sum(home_probs) / len(home_probs)
-                avg_away = sum(away_probs) / len(away_probs)
+                avg_home = home_probs[0]
+                avg_away = away_probs[0]
                 result[home_fg] = round(_remove_vig(avg_home, avg_away), 4)
         return result
 
-    def log_daily_prices(self, out_path: str = "data/market_prices.csv", cache_hours: float = 4.0) -> None:
+    def log_daily_prices(self, out_path: str = "data/market_prices.csv", cache_hours: float = 4.0,
+                          book_key: str = "draftkings", regions: str = "us") -> None:
         """
         Fetch today's odds and append to a running CSV log.
         Format: date, home_team_fg, away_team_fg, market_home_prob
@@ -165,7 +185,7 @@ class OddsAPIClient:
         """
         import pandas as pd
 
-        raw, _ = self.fetch_mlb_odds(cache_hours=cache_hours)
+        raw, _ = self.fetch_mlb_odds(bookmakers=[book_key], cache_hours=cache_hours, regions=regions)
         rows = []
         today_str = str(date.today())
         for game in raw:
@@ -177,6 +197,8 @@ class OddsAPIClient:
                 continue
             home_probs, away_probs = [], []
             for book in game.get("bookmakers", []):
+                if book.get("key") != book_key:
+                    continue
                 for market in book.get("markets", []):
                     if market.get("key") != "h2h":
                         continue
@@ -187,8 +209,8 @@ class OddsAPIClient:
                         home_probs.append(hp)
                         away_probs.append(ap)
             if home_probs:
-                avg_home = sum(home_probs) / len(home_probs)
-                avg_away = sum(away_probs) / len(away_probs)
+                avg_home = home_probs[0]
+                avg_away = away_probs[0]
                 rows.append({
                     "date": today_str,
                     "home_team_fg": home_fg,

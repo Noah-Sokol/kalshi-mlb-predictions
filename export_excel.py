@@ -23,6 +23,12 @@ LOG_PATH        = Path("data/bets_log.csv")
 OUT_PATH        = Path("data/picks_tracker.xlsx")
 TRACKING_START  = pd.Timestamp("2026-08-06")  # Aug 5th excluded — no bets placed yet
 
+# Market-prob floor for the "Filtered Picks" sheet. Mirrors the live floor daily_update.py
+# actually applies (currently 0.0 -- disabled; Monte Carlo showed removing the old 0.40
+# floor added +$619 P&L/2yr, see backtest.py). Update this if the live floor changes --
+# it used to be hardcoded to a stale 0.40 here, silently disagreeing with production.
+MIN_BET_MKT_PROB = 0.0
+
 # ── Palette ──────────────────────────────────────────────────────────────────
 C_YELLOW    = "BDD7EE"   # on-model bet rows — soft cornflower blue
 C_YELLOW_LT = "D1E3F3"   # off-script bet rows — slightly lighter blue
@@ -81,7 +87,8 @@ def write_picks_sheet(ws, df: pd.DataFrame, filtered: bool = False):
     ws.merge_cells("A2:O2")
     desc = ws["A2"]
     if filtered:
-        desc.value = ("FILTERED PICKS - Only bets passing quality filters (market >= 40%)  |  "
+        desc.value = ("FILTERED PICKS - Only bets clearing the market-prob floor "
+                      f"(currently {MIN_BET_MKT_PROB:.0%} -- see MIN_BET_MKT_PROB below)  |  "
                       "Theoretical: what you'd make  |  Actual P&L: what you made on bets you placed")
     else:
         desc.value = ("ALL MODEL RECOMMENDATIONS - Includes filtered bets  |  "
@@ -115,6 +122,7 @@ def write_picks_sheet(ws, df: pd.DataFrame, filtered: bool = False):
     rec_mask = df["recommended_side"].isin(["YES", "NO", "home", "away"])
     act_mask = df["actual_side"].isin(["home", "away", "YES", "NO"])
     bets = df[rec_mask | act_mask].copy()
+
     bets["_off_script"] = (
         ~bets["recommended_side"].isin(["YES", "NO", "home", "away"]) &
         bets["actual_side"].isin(["home", "away", "YES", "NO"])
@@ -122,7 +130,6 @@ def write_picks_sheet(ws, df: pd.DataFrame, filtered: bool = False):
 
     # Apply filters if requested
     if filtered:
-        MIN_BET_MKT_PROB = 0.40
         def passes_filter(row):
             # Use actual_side for off-script bets; recommended_side for on-model bets
             side = row["recommended_side"] if row["recommended_side"] in ("YES", "home", "NO", "away") else row.get("actual_side", "")
@@ -130,7 +137,7 @@ def write_picks_sheet(ws, df: pd.DataFrame, filtered: bool = False):
                 bet_team_prob = row["market_home_prob"]
             else:
                 bet_team_prob = 1 - row["market_home_prob"]
-            # Round to nearest 1% so 39.9% is treated as 40% and passes the gate
+            # Round to nearest 1% to avoid floating-point edge cases at the boundary
             return round(bet_team_prob, 2) >= MIN_BET_MKT_PROB
 
         bets = bets[bets.apply(passes_filter, axis=1)].copy()
@@ -161,9 +168,10 @@ def write_picks_sheet(ws, df: pd.DataFrame, filtered: bool = False):
 
         # Status
         hw = row.get("home_win")
+        pick_clean = pick.rstrip("*")  # off-script picks carry a trailing asterisk
         if pd.isna(hw):
             status = "—"
-        elif (pick == home and hw == 1) or (pick == away and hw == 0):
+        elif (pick_clean == home and hw == 1) or (pick_clean == away and hw == 0):
             status = "W"
         else:
             status = "L"

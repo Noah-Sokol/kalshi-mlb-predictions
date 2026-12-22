@@ -191,21 +191,40 @@ def main():
             odds_df = load_historical_odds()
             odds_df["_ds"] = pd.to_datetime(odds_df["date"]).dt.strftime("%Y-%m-%d")
             feat["_ds"]    = pd.to_datetime(feat["date"]).dt.strftime("%Y-%m-%d")
+            # game_seq (2026-09-25): disambiguates doubleheaders. Without this, both
+            # legs of a doubleheader (same date+matchup) matched the SAME consensus
+            # odds row (see src/data/historical_odds_parser.py header comment for the
+            # full rationale). Order by game_id within each date+matchup group as the
+            # best available proxy for chronological order (game 1 before the nightcap).
+            if "game_id" in feat.columns:
+                feat = feat.sort_values(["_ds", "home_team_fg", "away_team_fg", "game_id"])
+            feat["game_seq"] = feat.groupby(["_ds", "home_team_fg", "away_team_fg"]).cumcount()
             ODDS_COLS = [
-                "_ds", "home_team_fg", "away_team_fg",
+                "_ds", "home_team_fg", "away_team_fg", "game_seq",
                 "market_home_prob", "market_away_prob",
                 "n_bookmakers", "bookmaker_spread", "avg_vig",
                 "suspicious", "odds_source",
             ]
             # Drop any stale odds columns so re-runs stay clean
-            drop_existing = [c for c in ODDS_COLS[3:] if c in feat.columns]
+            drop_existing = [c for c in ODDS_COLS[4:] if c in feat.columns]
             if drop_existing:
                 feat = feat.drop(columns=drop_existing)
-            feat = feat.merge(
-                odds_df[ODDS_COLS],
-                on=["_ds", "home_team_fg", "away_team_fg"],
-                how="left",
-            ).drop(columns=["_ds"])
+            if "game_seq" not in odds_df.columns:
+                # Cached historical_odds_clean.csv predates the game_seq fix -- fall
+                # back to the old (doubleheader-colliding) join so this doesn't crash;
+                # delete data/processed/historical_odds_clean.csv and re-run to pick up
+                # the fix.
+                feat = feat.merge(
+                    odds_df[[c for c in ODDS_COLS if c != "game_seq"]],
+                    on=["_ds", "home_team_fg", "away_team_fg"],
+                    how="left",
+                ).drop(columns=["_ds", "game_seq"])
+            else:
+                feat = feat.merge(
+                    odds_df[ODDS_COLS],
+                    on=["_ds", "home_team_fg", "away_team_fg", "game_seq"],
+                    how="left",
+                ).drop(columns=["_ds", "game_seq"])
             feat["odds_source"] = feat["odds_source"].fillna("pythagorean_fallback")
             n_real  = (feat["odds_source"] == "real").sum()
             n_total = len(feat)

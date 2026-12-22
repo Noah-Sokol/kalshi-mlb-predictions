@@ -39,7 +39,7 @@ market; sizes bets via fractional Kelly criterion; and logs everything for daily
 │           (model_prob − market_prob)                                │
 │                      │                                              │
 │              Quality Filters                                        │
-│         (min 8% edge, min 40% mkt prob,                            │
+│         (min 9% edge, no mkt-prob floor,                            │
 │          min 33% team win pct)                                      │
 │                      │                                              │
 │           Fractional Kelly Sizing                                   │
@@ -53,41 +53,58 @@ market; sizes bets via fractional Kelly criterion; and logs everything for daily
 
 ## Live Performance
 
-> Tracking since **2026-08-06** &nbsp;|&nbsp; 15 games pending results &nbsp;|&nbsp; *Updated 2026-08-11 18:13*
+> Tracking since **2026-08-06** &nbsp;|&nbsp; 22 games pending results &nbsp;|&nbsp; *Updated 2026-12-22 11:21*
+> Model trained: **2026-09-25** &nbsp;|&nbsp; Odds fetched: **not yet today**
 
 | | Model Results |
 |---|---|
-| **Bets** | 19 |
-| **Win Rate** | 52.6% |
-| **P&L** | +$46.73 |
-| **ROI** | +36.9% |
-| **Wagered** | $126.54 |
+| **Bets** | 173 |
+| **Win Rate** | 46.8% |
+| **P&L** | +$83.28 |
+| **ROI** | +3.3% |
+| **Wagered** | $2520.04 |
 
 ### Recent Daily P&L
 
 | Date | Bets | P&L |
 |---|---|---|
-| 2026-08-10 | 2 | +$4.06 |
-| 2026-08-09 | 4 | +$3.35 |
-| 2026-08-08 | 3 | +$9.43 |
-| 2026-08-07 | 4 | +$13.91 |
-| 2026-08-06 | 4 | +$6.09 |
+| 2026-09-24 | 5 | -$56.32 |
+| 2026-09-23 | 3 | +$10.54 |
+| 2026-09-21 | 1 | +$24.09 |
+| 2026-09-19 | 7 | -$27.18 |
+| 2026-09-17 | 3 | -$31.84 |
+| 2026-09-16 | 9 | +$45.21 |
+| 2026-09-15 | 8 | +$19.58 |
+| 2026-09-14 | 4 | -$7.14 |
+| 2026-09-13 | 5 | +$35.94 |
+| 2026-09-12 | 6 | +$19.65 |
 
 ---
 
 ## Backtest Results (2023–2024 holdout)
 
 Holdout data: 4,859 MLB games not used in training.
-Historical closing lines from SportsBookReview (vig ~4.5% removed before edge calculation).
+Historical closing lines from SportsBookReview (sportsbook vig ~4.5% removed to get
+the fair market price used as the edge input — separate from the Kalshi fee below).
 Starting bankroll $1,000, 40% fractional Kelly.
 
-| Filter | Bets | Win Rate | ROI (vig-free) | ROI (with ~4.5% vig) |
+| Filter | Bets | Win Rate | ROI (no fees) | ROI (real Kalshi fee) |
 |---|---|---|---|---|
-| ≥8% edge (production threshold) | 244 | 54.5% | +10.4% | +5.4% |
-| ≥10% edge | 92 | 56.5% | +21.6% | +16.0% |
+| ≥9% edge (production) | 443 | 47.4% | +4.7% | +0.8% |
+| ≥10% edge | 330 | 45.5% | +2.7% | -1.3% |
 
-> The vig column shows what returns look like against real sportsbook prices —
-> a useful reality check on theoretical edge.
+> Kalshi charges no bookmaker-style vig — the "real Kalshi fee" column applies
+> Kalshi's actual per-contract trading fee (7% × price × (1-price), charged on
+> both wins and losses) instead of theoretical zero-cost odds. Real fills would
+> also have to cross Kalshi's live bid-ask spread, which isn't modeled here.
+
+Simulated P&L +$1134.76 (bankroll $1,000 → $2,134.67) with a **75% peak-to-trough max drawdown**. By year (real Kalshi fee): 2023: 217 bets, +4.1% ROI (+$2745.11); 2024: 226 bets, -2.0% ROI (-$1610.35).
+
+> **Caveat:** results are modest and noisy. The aggregate ROI is close to zero and the
+> year split above shows it is driven by the first holdout season; the simulated
+> bankroll path is extremely volatile (compounding Kelly sizing with a deep drawdown).
+> The model's edge has not been validated against anything more recent than 2024-09-30
+> (no 2025/2026 season data in the training set yet).
 
 ---
 
@@ -122,22 +139,36 @@ A positive edge means the model believes the home team is underpriced on Kalshi.
 
 ### 4. Quality Filters
 
-Before recommending a bet, three filters run:
+Before recommending a bet, quality gates run:
 
-- **Min edge ≥ 8%** — threshold validated via backtest grid search
-- **Bet-team market prob ≥ 40%** — avoids fighting heavily favored teams
+- **Min edge ≥ 9%** — current default threshold. A 3% floor looked Monte
+  Carlo-optimal before Kalshi's real per-contract trading fee was modeled (2026-09-21);
+  once that fee is priced in, thin-edge/high-volume bets can't absorb the ~3.5%-of-stake
+  average cost and 3% turns unprofitable. After removing a train/serve-skewed
+  `market_home_prob` model feature (2026-09-25), 7–8% became marginal and 9% was the
+  most robust point that was still profitable (443 holdout bets, calibration p≈0.046);
+  11–12% scores higher in Monte Carlo but on a much thinner sample. 9% is a
+  judgment call, not a proven optimum — the backtest edge is small (see the table
+  and caveat above) and varies a lot by season. Games just under the threshold
+  are still shown in a watchlist section of the daily output for manual review,
+  but are not auto-bet.
+- **Bet-team market prob floor: off by default** — an earlier analysis found the
+  38–40% market-prob zone catastrophically underperforms (−28.6% ROI) in isolation,
+  which is why a 40% floor used to be standard; a later Monte Carlo run found removing
+  the floor entirely still nets positive overall, so it's disabled by default now
+  (restore it with `--min-bet-mkt-prob 0.40`)
 - **Team last-20 win pct ≥ 33%** — avoids collapsing rosters whose stats lag reality
-
-Backtesting showed the 38–40% market prob zone has catastrophically bad returns (−28.6% ROI),
-confirming these filters are load-bearing.
+- **No NO/away bets vs. a home favorite ≥ 60%** — Monte Carlo shows this filter helps
+  at every edge threshold tested
 
 ### 5. Kelly Criterion Sizing
 
 ```
 Kelly fraction  =  (p × b − q) / b
-  where  b = (1 − market_prob) / market_prob   (Kalshi net odds)
-         p = model_prob
-         q = 1 − p
+  where  p = model_prob,  q = 1 − p
+         b = net win odds at Kalshi price m = market_prob, after Kalshi's real
+             per-contract trading fee (Kalshi charges no bookmaker vig):
+               b = (1 − m) / m  −  0.07 × (1 − m)
 
 Bet size = 40% × Kelly fraction × bankroll
          (capped at 7.5% of bankroll per bet)
@@ -169,7 +200,6 @@ backtest.py         # Replay strategy over historical data
 pipeline.py         # Rebuild full feature matrix and retrain model
 export_excel.py     # Regenerate Excel picks tracker
 generate_readme.py  # Auto-generate this README from live stats
-setup_scheduler.py  # Configure daily scheduled runs
 src/
   data/             # API clients: FanGraphs, Statcast, MLB API, Kalshi, odds
   features/         # Feature engineering: bullpen load, park factors, game context
@@ -178,7 +208,7 @@ src/
   tracking/         # Bet log read/write and P&L calculation
 data/
   bets_log.csv      # Live log of every prediction and bet result
-  backtest_nb_8pct.csv  # Holdout backtest results at 8% edge threshold
+  backtest_nb_9pct.csv  # Holdout backtest results at 9% edge threshold (current default)
 reports/            # Analysis: edge-vs-return correlation, market efficiency tests
 ```
 

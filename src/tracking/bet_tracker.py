@@ -8,6 +8,7 @@ Two P&L streams are maintained side by side:
 Log file: data/bets_log.csv
 One row per game per day the model had an opinion.
 """
+import logging
 from pathlib import Path
 from datetime import date, datetime
 from typing import Optional
@@ -15,7 +16,21 @@ from typing import Optional
 import pandas as pd
 import numpy as np
 
+from src.edge.kelly import (
+    dk_win_odds as _dk_win_odds,
+    novig_win_odds as _novig_win_odds,
+    novig_loss_mult as _novig_loss_mult,
+)
+
+log = logging.getLogger(__name__)
+
 LOG_PATH = Path("data/bets_log.csv")
+
+# Values of market_mode that mean "this bet was actually sized/executed against
+# NoVig's price and should use NoVig's fee model for P&L" (see fill_results()).
+# Legacy rows have market_mode==None/NaN (or, if ever set, "dk_signal" with no
+# NoVig price) and keep using the historical Kalshi-fee-based math unchanged.
+_NOVIG_EXECUTED_MODES = {"dual_min", "dk_signal"}
 
 COLUMNS = [
     "date",
@@ -35,6 +50,13 @@ COLUMNS = [
     "actual_dollars",
     "actual_pnl",
     "notes",
+    # Added for dual-quote (DraftKings vs NoVig) Mode B betting -- see daily_update.py.
+    # Legacy rows (before this feature) are blank/NaN in all of these, which is expected.
+    "market_mode",       # "dual_min", "dk_signal", or None/NaN for legacy rows
+    "dk_home_prob",       # DraftKings vig-removed home win prob, if available
+    "novig_home_prob",    # NoVig vig-removed home win prob, if available
+    "edge_dk",            # model_home_prob - dk_home_prob
+    "edge_novig",         # model_home_prob - novig_home_prob
 ]
 
 
@@ -69,18 +91,35 @@ def log_predictions(
     today_str = str(date.today())
     df = load_log()
 
+    locked_today = pd.DataFrame(columns=COLUMNS)
     if overwrite_today:
-        # Preserve any actual bets already recorded for today before wiping
-        actual_cols = ["actual_side", "actual_dollars", "actual_pnl", "notes"]
-        today_actuals = df[df["date"] == today_str][
-            ["home_team_fg", "away_team_fg"] + actual_cols
-        ].copy()
+        # Freeze any game that already has a recorded decision: keep its whole
+        # row (prediction + odds + stake as captured at decision time) so a later
+        # rerun can't rewrite the pick out from under a bet you already placed.
+        # actual_side == "none" is the "skipped" marker written by
+        # `record_bet.py TEAM none`; it counts as recorded (record_bet --all also
+        # treats it as already handled), so a rerun must not revert it to an
+        # unrecorded suggestion. Only blank/NaN actual_side rows are refreshed.
+        today_rows = df[df["date"] == today_str]
+        locked_mask = (
+            today_rows["actual_side"].notna()
+            & (today_rows["actual_side"].astype(str).str.strip() != "")
+        )
+        locked_today = today_rows[locked_mask].copy()
         df = df[df["date"] != today_str]
-    else:
-        today_actuals = None
+
+    locked_keys = set(
+        zip(locked_today["home_team_fg"], locked_today["away_team_fg"])
+    )
+
+    def _opt_float(v):
+        return round(float(v), 4) if v is not None else None
 
     rows = []
     for p in predictions:
+        # Don't re-log a game that's already frozen from a locked-in bet
+        if (p["home_team_fg"], p["away_team_fg"]) in locked_keys:
+            continue
         rows.append({
             "date":             p.get("date", today_str),
             "home_team_fg":     p["home_team_fg"],
@@ -97,28 +136,21 @@ def log_predictions(
             "actual_dollars":   None,
             "actual_pnl":       None,
             "notes":            None,
+            "market_mode":      p.get("market_mode"),
+            "dk_home_prob":     _opt_float(p.get("dk_home_prob")),
+            "novig_home_prob":  _opt_float(p.get("novig_home_prob")),
+            "edge_dk":          _opt_float(p.get("edge_dk")),
+            "edge_novig":       _opt_float(p.get("edge_novig")),
         })
 
     new_rows = pd.DataFrame(rows, columns=COLUMNS)
-
-    # Re-apply any actual bets that were recorded before this run
-    if overwrite_today and today_actuals is not None and not today_actuals.empty:
-        for _, act in today_actuals.iterrows():
-            mask = (
-                (new_rows["home_team_fg"] == act["home_team_fg"]) &
-                (new_rows["away_team_fg"] == act["away_team_fg"])
-            )
-            if mask.any():
-                idx = new_rows[mask].index[0]
-                for col in actual_cols:
-                    if pd.notna(act[col]):
-                        new_rows.at[idx, col] = act[col]
 
     # Align dtypes before concat to avoid pandas NA-column dtype change warning
     for col in df.columns:
         if col in new_rows.columns and df[col].dtype != object:
             new_rows[col] = new_rows[col].astype(df[col].dtype, errors='ignore')
-    combined = pd.concat([df, new_rows], ignore_index=True)
+    frames = [df] + ([locked_today] if not locked_today.empty else []) + [new_rows]
+    combined = pd.concat(frames, ignore_index=True)
     _save_log(combined)
     print(f"  Logged {len(rows)} predictions ({sum(1 for r in rows if r['recommended_side'] != 'none')} bets suggested)")
 
@@ -143,49 +175,84 @@ def fill_results(games_with_outcomes: pd.DataFrame) -> int:
 
     updated = 0
     for idx, row in df.iterrows():
-        if pd.notna(df.at[idx, "home_win"]):
-            continue  # already filled
-        match = outcomes[
-            (outcomes["date"] == row["date"]) &
-            (outcomes["home_team_fg"] == row["home_team_fg"]) &
-            (outcomes["away_team_fg"] == row["away_team_fg"])
-        ]
-        if match.empty:
-            continue
-
-        hw = int(match.iloc[0]["home_win"])
-        df.at[idx, "home_win"] = hw
-
-        # Compute theoretical P&L
-        side = row["recommended_side"]
-        dollars = row["suggested_dollars"]
-        mkt = row["market_home_prob"]
-        if side in ("home", "YES", "away", "NO") and pd.notna(dollars) and pd.notna(mkt) and float(dollars) > 0:
-            mkt = float(mkt)
-            dollars = float(dollars)
-            if side in ("home", "YES"):
-                won = hw == 1
-                win_odds = (1 - mkt) / mkt if mkt > 0 else 1.0
-            else:
-                won = hw == 0
-                win_odds = mkt / (1 - mkt) if mkt < 1 else 1.0
-            df.at[idx, "theoretical_pnl"] = round(dollars * win_odds if won else -dollars, 2)
-        else:
-            df.at[idx, "theoretical_pnl"] = 0.0
-
-        # Compute actual P&L if bet was recorded
+        hw_known = pd.notna(df.at[idx, "home_win"])
         actual_side = df.at[idx, "actual_side"]
-        actual_dollars = df.at[idx, "actual_dollars"]
-        if pd.notna(actual_side) and actual_side not in (None, "none", "") and pd.notna(actual_dollars) and pd.notna(mkt):
-            actual_dollars = float(actual_dollars)
-            mkt = float(mkt)
-            if actual_side in ("home", "YES"):
-                won = hw == 1
-                win_odds = (1 - mkt) / mkt if mkt > 0 else 1.0
+        actual_bet_recorded = pd.notna(actual_side) and actual_side not in (None, "none", "")
+        actual_pnl_missing = pd.isna(df.at[idx, "actual_pnl"])
+
+        if hw_known:
+            # Row already has a result — only re-process if actual bet was recorded
+            # after results were first filled (actual_pnl still missing).
+            if not (actual_bet_recorded and actual_pnl_missing):
+                continue
+            hw = int(df.at[idx, "home_win"])
+        else:
+            match = outcomes[
+                (outcomes["date"] == row["date"]) &
+                (outcomes["home_team_fg"] == row["home_team_fg"]) &
+                (outcomes["away_team_fg"] == row["away_team_fg"])
+            ]
+            if match.empty:
+                continue
+
+            hw = int(match.iloc[0]["home_win"])
+            df.at[idx, "home_win"] = hw
+
+            # Compute theoretical P&L
+            side = row["recommended_side"]
+            dollars = row["suggested_dollars"]
+            mkt = row["market_home_prob"]
+            _mode = row.get("market_mode") if "market_mode" in row.index else None
+            _is_novig_mode = pd.notna(_mode) and _mode in _NOVIG_EXECUTED_MODES
+            if side in ("home", "YES", "away", "NO") and pd.notna(dollars) and pd.notna(mkt) and float(dollars) > 0:
+                mkt_f = float(mkt)
+                dollars_f = float(dollars)
+                if side in ("home", "YES"):
+                    won = hw == 1
+                else:
+                    won = hw == 0
+                if _is_novig_mode:
+                    # New dual-quote/NoVig-execution rows: fee applied to both win
+                    # AND loss legs (fixes the old missing-fee-on-loss bug), but
+                    # ONLY for rows tagged with the new market_mode -- legacy rows
+                    # (below) keep producing the exact numbers already logged.
+                    win_odds = _novig_win_odds(mkt_f, side)
+                    loss_mult = _novig_loss_mult(mkt_f, side)
+                    df.at[idx, "theoretical_pnl"] = round(
+                        dollars_f * win_odds if won else dollars_f * loss_mult, 2
+                    )
+                else:
+                    # Legacy behavior -- untouched, including the loss-leg bug
+                    # (no fee subtracted on a loss). Do not "fix" this branch.
+                    win_odds = _dk_win_odds(mkt_f, side)
+                    df.at[idx, "theoretical_pnl"] = round(dollars_f * win_odds if won else -dollars_f, 2)
             else:
-                won = hw == 0
-                win_odds = mkt / (1 - mkt) if mkt < 1 else 1.0
-            df.at[idx, "actual_pnl"] = round(actual_dollars * win_odds if won else -actual_dollars, 2)
+                df.at[idx, "theoretical_pnl"] = 0.0
+
+        # Compute actual P&L if bet was recorded (runs for new results AND retroactive fills)
+        actual_dollars = df.at[idx, "actual_dollars"]
+        mkt = row["market_home_prob"]
+        _mode = row.get("market_mode") if "market_mode" in row.index else None
+        _is_novig_mode = pd.notna(_mode) and _mode in _NOVIG_EXECUTED_MODES
+        if actual_bet_recorded and pd.notna(actual_dollars) and pd.notna(mkt):
+            actual_dollars_f = float(actual_dollars)
+            mkt_f = float(mkt)
+            won = (hw == 1) if actual_side in ("home", "YES") else (hw == 0)
+            if _is_novig_mode:
+                win_odds = _novig_win_odds(mkt_f, actual_side)
+                loss_mult = _novig_loss_mult(mkt_f, actual_side)
+                df.at[idx, "actual_pnl"] = round(
+                    actual_dollars_f * win_odds if won else actual_dollars_f * loss_mult, 2
+                )
+            else:
+                win_odds = _dk_win_odds(mkt_f, actual_side)
+                df.at[idx, "actual_pnl"] = round(actual_dollars_f * win_odds if won else -actual_dollars_f, 2)
+        elif actual_bet_recorded and pd.isna(mkt):
+            log.warning(
+                "actual_pnl can't be computed for %s @ %s (%s) — market_home_prob is missing; "
+                "this bet's P&L will stay blank until that's backfilled",
+                row["away_team_fg"], row["home_team_fg"], row["date"],
+            )
 
         updated += 1
 
@@ -240,7 +307,8 @@ def print_summary(n_days: int = 30) -> None:
     recent = df[(df["date"] >= cutoff) & (df["date"] >= tracking_start)].copy()
 
     print(f"\n{'='*65}")
-    print(f"  BET TRACKER — last {n_days} days")
+    label = "all time" if n_days >= 9999 else f"last {n_days} days"
+    print(f"  BET TRACKER — {label}")
     print(f"{'='*65}")
 
     settled = recent.dropna(subset=["home_win"])
@@ -278,10 +346,10 @@ def print_summary(n_days: int = 30) -> None:
             actual.groupby(actual["date"].dt.date)
             .agg(pnl=("actual_pnl", "sum"), n=("actual_pnl", "count"))
             .sort_index(ascending=False)
-            .head(14)
+            .head(7)
         )
         print()
-        print("  Daily actual P&L (last 14 days with results):")
+        print("  Daily actual P&L (last 7 days with results):")
         for d, row in daily.iterrows():
             sign = "+" if row["pnl"] >= 0 else ""
             print(f"    {d}  {sign}${row['pnl']:.2f}  ({int(row['n'])} bets)")
